@@ -577,6 +577,8 @@ function trackSpeed(tr,add){ const t=nowT(); tr.samples=tr.samples||[]; tr.acked
 async function opfsDir(){ try{ if(!navigator.storage||typeof navigator.storage.getDirectory!=='function') return null; return await navigator.storage.getDirectory(); }catch(_){ return null; } }
 async function sendFileV2(file,target){ if(!file) throw new Error('no file'); const tgt=target||'broadcast'; const id=uid(); const size=file.size; const total=Math.max(1,Math.ceil(size/CHUNK));
   const tr={id,role:'send',file,name:file.name||'unnamed',size,total,fileType:file.type||'application/octet-stream',target:tgt,senderPeer:null,selfId:null,declinedPeers:new Set(),declinedAll:false,cwnd:4,ssthresh:64,rttCount:0,nextIdx:0,retryQueue:[],inFlight:new Map(),acked:new Set(),confirmations:new Set(),paused:false,cancelled:false,done:false,complete:false,startTime:nowT(),samples:[],ackedBytes:0,speedMBs:0,etaSec:null,hash:null,pumpRunning:false};
+  tr.isImage=String(tr.fileType).startsWith('image/');
+  if(tr.isImage){ try{ tr.url=URL.createObjectURL(file); }catch(_){} }
   try{ tr.selfId=(window.Search&&(window.Search.myId))||null; }catch(_){}
   transfers.set(id,tr);
   netSend(tgt,{t:'file-announce',id,name:tr.name,size,total,fileType:tr.fileType,sender:tr.selfId});
@@ -705,13 +707,40 @@ const msgInput=$('#msgInput');
 let lastTypeSent=0;
 const typingPeers=new Map();
 
+const LINK_RE=/\b(?:(?:https?:\/\/|www\.)[^\s<>"'\x60]+|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|net|edu|gov|mil|int|info|biz|name|pro|app|dev|io|ai|co|me|tv|xyz|site|online|store|tech|cloud|link|live|news|blog|shop|club|world|email|design|studio|agency|digital|media|games|group|ltd|inc|llc|plus|today|life|love|art|wiki|zone|space|website|fun|icu|top|vip|cc|gg|ly|to|so|fm|am|uk|us|ca|au|de|fr|es|it|nl|be|ch|at|se|no|dk|fi|pl|pt|ie|nz|jp|cn|kr|in|br|mx|ru|ua|tr|za|ae|il|sg|hk|tw|eu)(?::\d{1,5})?(?:[/?#][^\s<>"'\x60]*)?)/gi;
+function appendLinkified(el,text){
+  text=String(text==null?'':text);
+  let last=0,m; LINK_RE.lastIndex=0;
+  while((m=LINK_RE.exec(text))){
+    let url=m[0], tail='';
+    if(!/^(?:https?:\/\/|www\.)/i.test(url) && m.index>0 && /[@\w./-]/.test(text[m.index-1])) continue;
+    let trimmed=true;
+    while(trimmed){ trimmed=false;
+      while(/[.,!?;:]$/.test(url)){ tail=url.slice(-1)+tail; url=url.slice(0,-1); trimmed=true; }
+      while(/[)\]}]$/.test(url)){
+        const end=url.slice(-1), open=end===')'?'(':end===']'?'[':'{';
+        if(url.split(end).length<=url.split(open).length) break;
+        tail=end+tail; url=url.slice(0,-1); trimmed=true;
+      }
+    }
+    if(!url || /^(?:https?:\/\/|www\.)$/i.test(url)) continue;
+    if(m.index>last) el.appendChild(document.createTextNode(text.slice(last,m.index)));
+    const a=document.createElement('a');
+    a.href=/^https?:\/\//i.test(url)?url:('https://'+url);
+    a.textContent=url; a.target='_blank'; a.rel='noopener noreferrer';
+    el.appendChild(a);
+    if(tail) el.appendChild(document.createTextNode(tail));
+    last=m.index+m[0].length;
+  }
+  if(last<text.length) el.appendChild(document.createTextNode(text.slice(last)));
+}
 function addMsg({name,text,me=false,sys=false,img=null,fileUrl=null,fileName=null,time=null}){
   const d=document.createElement('div'); d.className='msg'+(me?' me':'')+(sys?' sys':'');
   const ts=time||new Date().toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit',second:'2-digit'});
   if(sys){ d.textContent=text; }
   else{
     const meta=document.createElement('div'); meta.className='meta'; meta.textContent=name+' • '+ts; d.appendChild(meta);
-    if(text){ const sp=document.createElement('div'); sp.textContent=text; d.appendChild(sp); }
+    if(text){ const sp=document.createElement('div'); appendLinkified(sp,text); d.appendChild(sp); }
     if(img){ const im=document.createElement('img'); im.src=img; im.alt=fileName||'image'; d.appendChild(im); }
     else if(fileUrl){ const a=document.createElement('a'); a.href=fileUrl; a.download=fileName||'file'; a.textContent='📎 '+ (fileName||'download'); a.target='_blank'; d.appendChild(a); }
   }
@@ -835,6 +864,7 @@ window.FileUI={
       const sp=document.createElement('div');
       sp.textContent=pub.declinedAll?('⬆ '+pub.name+' ('+fmtBytes(pub.size)+') — declined by all peers, nobody received it'):('⬆ '+pub.name+' ('+fmtBytes(pub.size)+') — sent ✓'+(pub.confirmations&&pub.confirmations.length?' ('+pub.confirmations.length+' confirmed)':''));
       d.appendChild(sp);
+      if(pub.url && (String(pub.fileType||'').startsWith('image/') || pub.isImage)){ const im=document.createElement('img'); im.src=pub.url; im.alt=pub.name||'image'; d.appendChild(im); }
     } else {
       if(!pub.url) return;
       d.className='msg';
@@ -912,6 +942,23 @@ document.addEventListener('keydown',e=>{ if(e.key==='Escape'){ imgOv.style.displ
 $('#btnFile').addEventListener('click',()=>$('#fileInput').click());
 $('#fileInput').addEventListener('change',e=>{ sendFiles(e.target.files); e.target.value=''; });
 function sendFiles(files){ if(!files||!files.length) return; for(const f of files){ try{ window.FileV2.sendFileV2(f,'broadcast'); }catch(err){ toast('Send failed: '+err.message); } } }
+/* paste clipboard images as photo uploads */
+document.addEventListener('paste',e=>{
+  const cd=e.clipboardData; if(!cd) return;
+  const ae=document.activeElement;
+  if(ae && ae!==msgInput && (ae.tagName==='INPUT' || ae.tagName==='TEXTAREA' || ae.isContentEditable)) return;
+  const imgs=[];
+  if(cd.items){ for(const it of Array.from(cd.items)){ if(it.kind==='file' && /^image\//i.test(it.type||'')){ const f=it.getAsFile(); if(f) imgs.push(f); } } }
+  if(!imgs.length && cd.files){ for(const f of Array.from(cd.files)){ if(/^image\//i.test(f.type||'')) imgs.push(f); } }
+  if(!imgs.length) return;
+  e.preventDefault();
+  const d=new Date(), p=n=>String(n).padStart(2,'0');
+  const stamp=d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+'-'+p(d.getHours())+p(d.getMinutes())+p(d.getSeconds());
+  sendFiles(imgs.map((f,i)=>{
+    const ext=((String(f.type||'image/png').split('/')[1]||'png').split('+')[0].replace(/^jpeg$/i,'jpg').replace(/[^a-z0-9]/gi,'')||'png').toLowerCase();
+    return new File([f],'pasted-photo-'+stamp+(i?'-'+(i+1):'')+'.'+ext,{type:f.type||'image/png',lastModified:Date.now()});
+  }));
+});
 /* drag & drop overlay */
 const ov=$('#dropOverlay'); let dragN=0;
 window.addEventListener('dragenter',e=>{ e.preventDefault(); dragN++; ov.classList.add('show'); });
